@@ -20,9 +20,13 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .downloads import Download
 
 HISTORY = 500
+TFTP_DL_KIND = "tftp_dl"
 
 
 class NoCompliantPort(Exception):
@@ -36,7 +40,7 @@ def _overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
 @dataclass
 class Session:
     id: str
-    kind: str  # "normal" | "tftp"
+    kind: str  # "normal" | "tftp" | "tftp_dl"
     public_port: int
     internal_id: str
     internal_host: str
@@ -48,15 +52,16 @@ class Session:
     first_recv_at: Optional[float] = None
     last_send_at: Optional[float] = None
     last_send_payload_len: int = 0
+    download_id: Optional[str] = None      # tftp_dl: linked Download id
     events: list[str] = field(default_factory=list)
     history_ports: list[int] = field(default_factory=list)  # 实际发包端口
 
     @property
     def accept_range(self) -> tuple[int, int]:
         """Source-port range, on the upstream IP, that may reach this session."""
-        if self.kind == "tftp" and self.pinned_port is None:
+        if self.kind in ("tftp", TFTP_DL_KIND) and self.pinned_port is None:
             return (1, 65535)
-        if self.kind == "tftp":
+        if self.kind in ("tftp", TFTP_DL_KIND):
             return (self.pinned_port, self.pinned_port)
         return (self.upstream_port, self.upstream_port)
 
@@ -78,6 +83,7 @@ class Session:
             "accepted_source_port_range": f"{lo}-{hi}" if lo != hi else str(lo),
             "first_recv_at": self.first_recv_at,
             "last_send_at": self.last_send_at,
+            "download_id": self.download_id,
             "actual_send_ports": self.history_ports,
             "events": self.events,
         }
@@ -105,6 +111,16 @@ class NatEngine:
         self.dispatch_log: deque = deque(maxlen=HISTORY)
         self._seq = 0
         self._stopping = False
+        # Download subsystem (set from main to avoid an import cycle).
+        self.download_manager = None
+        # Stale TFTP TIDs left by finished downloads: detained replies from
+        # an old transfer must never leak into a download that reused the
+        # same public port. The tuple is scoped to the public port where the
+        # old transfer lived, because loopback ephemeral source ports can be
+        # re-used: an identical TID number on a different public port is a
+        # different, legitimate session.
+        # key: (upstream host, stale source port) -> set of public ports
+        self.stale_tids: dict[tuple[str, int], set[int]] = {}
         # One ephemeral socket is enough for outbound packets to internal endpoints.
         self.internal_send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.internal_send_sock.bind(("127.0.0.1", 0))
@@ -116,10 +132,15 @@ class NatEngine:
             self._close_public_socks()
             self.sessions.clear()
             self.dispatch_log.clear()
+            self.stale_tids.clear()
             self.pool = list(pool_ports)
             self.max_per_port = max_per_port
             self.bind_host = bind_host
             self._seq = 0
+            # Reset downloads last so its admission semaphore is rebuilt for
+            # the new pool capacity.
+            if self.download_manager is not None:
+                self.download_manager.reset()
 
     def reset_round(self) -> None:
         """Reset the drill round: sessions, public sockets, dispatch history."""
@@ -127,6 +148,9 @@ class NatEngine:
             self._close_public_socks()
             self.sessions.clear()
             self.dispatch_log.clear()
+            self.stale_tids.clear()
+            if self.download_manager is not None:
+                self.download_manager.reset()
             self._seq = 0
             for ep in self.endpoints.values():
                 ep.messages.clear()
@@ -200,15 +224,57 @@ class NatEngine:
             if local_port not in self.public_socks:
                 return
             candidate: Optional[Session] = None
+            # Explicit routing first: an inbound TFTP datagram whose source
+            # port equals a live download's pinned TID belongs to that exact
+            # download. The local receiving port is part of the key so two
+            # concurrent downloads on two public ports can never cross even
+            # before their TIDs are pinned.
             for sess in self.sessions.values():
+                if sess.kind != TFTP_DL_KIND:
+                    continue
                 if sess.public_port != local_port:
                     continue
                 if sess.upstream_host != src_host:
                     continue
-                lo, hi = sess.accept_range
-                if lo <= src_port <= hi:
+                if sess.pinned_port is not None \
+                        and sess.pinned_port == src_port:
                     candidate = sess
                     break
+            if candidate is None:
+                for sess in self.sessions.values():
+                    if sess.public_port != local_port:
+                        continue
+                    if sess.upstream_host != src_host:
+                        continue
+                    # A not-yet-pinned TFTP session only accepts its own
+                    # first reply arriving on the public port it was
+                    # allocated; the local_port equality above guarantees a
+                    # wide (1-65535) session cannot grab another session's
+                    # traffic on a different public port.
+                    lo, hi = sess.accept_range
+                    if lo <= src_port <= hi:
+                        candidate = sess
+                        break
+
+            # Stale-TID guard: a detained/lingering reply from an old
+            # transfer whose public port has been reused must never enter
+            # the new download, and must never become its pin either. The
+            # mark is scoped to (upstream host, TID, public receiving port),
+            # so the same TID number on a different public port (a distinct,
+            # legitimate session) is unaffected.
+            if local_port in self.stale_tids.get(
+                        (src_host, src_port), set()):
+                record = {
+                    "ts": time.time(),
+                    "local_port": local_port,
+                    "src": f"{src_host}:{src_port}",
+                    "bytes": len(data),
+                    "matched_session": None,
+                    "delivered": False,
+                    "blocked_reason": "stale-tid-from-finished-download",
+                }
+                self.dispatch_log.append(record)
+                return
             record = {
                 "ts": time.time(),
                 "local_port": local_port,
@@ -223,7 +289,8 @@ class NatEngine:
 
             # TFTP first packet: pin to the actually observed source port, then
             # immediately re-allocate within the narrowed range (no move rule).
-            if candidate.kind == "tftp" and candidate.pinned_port is None:
+            if candidate.kind in ("tftp", TFTP_DL_KIND) \
+                    and candidate.pinned_port is None:
                 old_port = candidate.public_port
                 candidate.pinned_port = src_port
                 candidate.first_recv_at = time.time()
@@ -247,6 +314,23 @@ class NatEngine:
                 candidate.log(f"收到回包 {src_host}:{src_port} "
                               f"-> 内网 {candidate.internal_host}:{candidate.internal_port} "
                               f"({len(data)} 字节)")
+
+            # TFTP download traffic is consumed by the download manager's
+            # client state machine, not forwarded as a plain message.
+            if candidate.kind == TFTP_DL_KIND and self.download_manager is not None:
+                dl = self.download_manager.downloads.get(candidate.download_id)
+                if dl is not None and dl.state not in (
+                        "success", "failed", "skipped"):
+                    dl.pinned_tid = candidate.pinned_port
+                    dl.note_reply(data)
+                    record["delivered"] = True
+                    record["routed_to"] = "download_manager"
+                    record["download_id"] = dl.id
+                    self.dispatch_log.append(record)
+                    return
+                record["error"] = "download not active"
+                self.dispatch_log.append(record)
+                return
 
             ep = self.endpoints.get(candidate.internal_id)
             if ep is None:
@@ -304,11 +388,122 @@ class NatEngine:
                      f"接受范围 {sess.accept_range} 分配公网端口 {port}")
             return sess
 
+    # ----------------------------------------------------- TFTP download I/O
+    def can_allocate_download(self, dl: "Download") -> bool:
+        """Non-mutating check: does any public port admit this download?
+
+        A pre-pin TFTP download accepts 1-65535, so it needs a port with no
+        range overlap; range/cap rules are exactly the allocation rules.
+        """
+        with self.lock:
+            probe = Session(
+                id="probe",
+                kind=TFTP_DL_KIND,
+                public_port=-1,
+                internal_id=dl.internal_endpoint_id,
+                internal_host="127.0.0.1",
+                internal_port=0,
+                upstream_host=dl.upstream_host,
+                upstream_port=dl.upstream_port,
+                created_at=time.time(),
+                download_id=dl.id,
+            )
+            try:
+                self._allocate_locked(probe)
+            except NoCompliantPort:
+                return False
+            return True
+
+    def create_download_session(self, dl: "Download") -> Session:
+        """Allocate (and lazily bind) a public port for a TFTP download.
+
+        Called by the download worker; the worker itself only starts when a
+        compliant port exists, so the wide (1-65535) pre-pin range is
+        guaranteed to fit under the same no-move allocation discipline.
+        """
+        with self.lock:
+            ep = self.endpoints.get(dl.internal_endpoint_id)
+            if ep is None:
+                raise ValueError(
+                    f"unknown internal endpoint id: {dl.internal_endpoint_id}")
+            sess = Session(
+                id=self._next_id("sess"),
+                kind=TFTP_DL_KIND,
+                public_port=-1,
+                internal_id=dl.internal_endpoint_id,
+                internal_host=ep.host,
+                internal_port=ep.port,
+                upstream_host=dl.upstream_host,
+                upstream_port=dl.upstream_port,
+                created_at=time.time(),
+                download_id=dl.id,
+            )
+            port = self._allocate_locked(sess)
+            sess.public_port = port
+            self.sessions[sess.id] = sess
+            sess.log(f"下载会话建立({dl.id}) 上游 "
+                     f"{dl.upstream_host}:{dl.upstream_port} 分配公网端口 {port}")
+            return sess
+
+    def send_download(self, dl: "Download", payload: bytes) -> None:
+        """Send one datagram of the download from its public NAT socket."""
+        with self.lock:
+            sess = next((s for s in self.sessions.values()
+                         if s.kind == TFTP_DL_KIND
+                         and s.download_id == dl.id), None)
+            if sess is None:
+                raise ValueError(f"download session gone: {dl.id}")
+            sock = self._ensure_public_socket(sess.public_port)
+            # After the first reply pins the TID, ACKs go to that source
+            # port (RFC 1350); before pinning the RRQ targets the well-known.
+            target_port = (sess.pinned_port if sess.pinned_port is not None
+                           else sess.upstream_port)
+            sock.sendto(payload, (sess.upstream_host, target_port))
+            sess.last_send_at = time.time()
+            sess.last_send_payload_len = len(payload)
+            sess.history_ports.append(sess.public_port)
+            if len(sess.history_ports) > HISTORY:
+                del sess.history_ports[: len(sess.history_ports) - HISTORY]
+
+    def session_pinned_port(self, dl: "Download") -> Optional[int]:
+        with self.lock:
+            sess = next((s for s in self.sessions.values()
+                         if s.kind == TFTP_DL_KIND
+                         and s.download_id == dl.id), None)
+            return sess.pinned_port if sess is not None else None
+
+    def finish_download(self, dl: "Download") -> None:
+        """Release the download's public port and mark its TID stale.
+
+        Any detained reply still in flight from that TID is then blocked by
+        the stale-TID guard, so port reuse can never cross downloads.
+        """
+        with self.lock:
+            sess = next((s for s in self.sessions.values()
+                         if s.kind == TFTP_DL_KIND
+                         and s.download_id == dl.id), None)
+            if sess is None:
+                return
+            port = sess.public_port
+            if sess.pinned_port is not None:
+                self.stale_tids.setdefault(
+                    (sess.upstream_host, sess.pinned_port),
+                    set()).add(port)
+            dl.public_port = port
+            del self.sessions[sess.id]
+            self._release_public_socket_if_idle(port)
+            dl.log(f"下载结束({dl.state}), 释放公网端口 {port}, "
+                   f"TID {sess.pinned_port} 列入陈旧名单")
+
     def delete_session(self, session_id: str) -> None:
         with self.lock:
             sess = self.sessions.pop(session_id, None)
             if sess is None:
                 raise ValueError(f"unknown session id: {session_id}")
+            if sess.kind == TFTP_DL_KIND and sess.pinned_port is not None:
+                self.stale_tids.setdefault(
+                    (sess.upstream_host, sess.pinned_port),
+                    set()).add(sess.public_port)
             port = sess.public_port
             self._release_public_socket_if_idle(port)
 

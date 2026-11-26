@@ -82,3 +82,30 @@ class TransmitReq(BaseModel):
         if len(v) % 2 or any(c not in "0123456789abcdefABCDEF" for c in v):
             raise ValueError("body_hex is not valid hexadecimal")
         return v
+
+
+class DownloadReq(BaseModel):
+    filename: Literal["sample-1500.bin", "sample-1536.bin"] = Field(
+        ..., description="/docs 提供的二进制样例: 1500 或 1536 字节")
+    internal_endpoint_id: str = Field(..., description="发起下载的模拟内网端点")
+    cap_packets: int = Field(
+        ..., ge=1,
+        description="公网双向 UDP 包数上限(收+发, 重传/丢包照计)")
+    cap_data_payload_bytes: int = Field(
+        ..., ge=4,
+        description="DATA 负载字节上限(含 4 字节 TFTP 头, 重发照计)")
+    block_size: Literal[512, 256] = Field(
+        512, description="优先块长: 默认 512, 或按 RFC 2348 协商 256")
+    loss_mode: Literal["none", "drop-data1", "drop-ack1"] = Field(
+        "none",
+        description="none=不丢包; drop-data1=实发后丢弃首个 DATA 1; "
+                    "drop-ack1=实发后丢弃首个 ACK 1")
+    detain_token: Optional[str] = Field(
+        None, description="可选: 上游暂扣首回应直到该 token 被放行")
+
+    @field_validator("cap_packets", "cap_data_payload_bytes")
+    @classmethod
+    def _pos(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("cap must be positive")
+        return v
